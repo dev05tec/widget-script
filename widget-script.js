@@ -12,6 +12,59 @@
   // botão/balão estilizados, animações, layout expandido) e carregar o widget oficial sem alterações.
   // Também dá para desativar por página com data-extensions="false" na tag do script.
   const ENABLE_EXTENSIONS = options.extensions !== undefined ? options.extensions !== "false" : true;
+
+  // ── Sorteio widget antigo (Tiflux) x novo (Bia) ─────────────────────────────────────────────
+  // 30/11: a % vem do servidor da Bia (aba Configurar do Fluxo da Bia). O dono pediu: sorteia DE NOVO a cada vez que a
+  // página abre (recarregar já pode trocar o widget); nada fica guardado. 0% = todo mundo no antigo; 100% = todo mundo no novo.
+  // Testes: ?widget=novo ou ?widget=antigo no endereço da página.
+  // Sem resposta do servidor ou falha ao carregar a Bia → widget antigo (o cliente nunca fica sem chat).
+  // data-bia-api="https://…" troca o servidor; data-sorteio="false" desliga o sorteio (sempre o antigo).
+  const BIA_SERVIDOR = String(options.biaApi || "https://tecnoponto-ia.onrender.com").replace(/\/$/, "");
+  try { window.localStorage.removeItem("@BiaWidget:sorteio"); } catch {}   // sorteio guardado da versão anterior: não vale mais
+  const avisaVisto = (qual, pessoa, motivo) => {
+    try {
+      const corpo = JSON.stringify({ qual, pessoa: !!pessoa, motivo: motivo || "" });
+      const url = BIA_SERVIDOR + "/tecnoponto-ia/sim/widget/visto";
+      if (navigator.sendBeacon) navigator.sendBeacon(url, corpo);
+      else fetch(url, { method: "POST", body: corpo, mode: "no-cors", keepalive: true }).catch(() => {});
+    } catch {}
+  };
+  const sorteiaWidget = async () => {
+    const forcado = new URLSearchParams(window.location.search).get("widget");
+    if (forcado === "novo" || forcado === "antigo") return { qual: forcado, motivo: "forcado" };
+    if (options.sorteio === "false") return { qual: "antigo", motivo: "desligado" };
+    let percent = null;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 2500);
+      const r = await fetch(BIA_SERVIDOR + "/tecnoponto-ia/sim/widget/sorteio", { signal: ctrl.signal, credentials: "omit", cache: "no-store" });
+      clearTimeout(t);
+      if (r.ok) percent = Number((await r.json()).percent);
+    } catch {}
+    if (!Number.isFinite(percent)) return { qual: "antigo", motivo: "sem_servidor" };
+    if (percent <= 0) return { qual: "antigo", motivo: "zero" };
+    if (percent >= 100) return { qual: "novo", motivo: "cem" };
+    const qual = Math.random() * 100 < percent ? "novo" : "antigo";
+    return { qual, motivo: "sorteio" };
+  };
+  // Novo = a Bia (bia.js) já no modo Tiflux, com o MESMO token do widget antigo: o cliente cai no mesmo Tiflux.
+  const carregaNovo = (casoFalhe) => {
+    const token = options.token || window.TifluxWidgetConfig?.token || "4dbbca22-ea44-4171-a4c7-23b3031a77d4";
+    try {
+      window.localStorage.setItem("bia:modoChat", JSON.stringify("tiflux"));
+      window.localStorage.setItem("bia:tifluxToken", JSON.stringify(token));    } catch {}
+    window.__BIA_CLIENTE = true;   // a Bia não pede a senha do simulador pro cliente
+    const s = document.createElement("script");
+    s.src = BIA_SERVIDOR + "/bia.js";
+    s.async = true;
+    s.dataset.biaWidgetSorteio = "novo";
+    let feito = false;
+    const falhou = () => { if (feito) return; feito = true; s.remove(); casoFalhe(); };
+    s.onload = () => { feito = true; };
+    s.onerror = falhou;
+    setTimeout(() => { if (!window.__biaSite) falhou(); }, 15000);
+    (document.head || document.documentElement).appendChild(s);
+  };
   const state = { initialized: false };
   // A fila acompanha mensagens renderizadas, inclusive as recebidas por eventos.
   // Só o clique arma a fila; mensagens já presentes nesse momento são histórico.
@@ -33,7 +86,44 @@
     queue.status = "waiting";
     queue.refresh?.();
   };
+  // Remove comentários internos e separa o trecho "mensagem para o atendente" em um cartão próprio.
+  // Roda a cada renderização da lista; nunca pode lançar erro (uma exceção aqui deixaria o chat em branco).
+  window.__SecullumTransformMessages = (input) => {
+    if (!Array.isArray(input)) return input;
+    try {
+      const markerText = "Olá, a assistente virtual me orientou a enviar esta mensagem para detalhar " + "o caso.";
+      const result = [];
+      for (const message of input) {
+        if (!message || typeof message !== "object") { result.push(message); continue; }
+        if (message.type === "comment") {
+          if (typeof message.body === "string") window.__SecullumCommentBodies.add(message.body);
+          continue;
+        }
+        if (!message.out && typeof message.body === "string") {
+          const index = message.body.indexOf(markerText);
+          if (index >= 0) {
+            const before = message.body.slice(0, index);
+            const copy = { ...message, type: "secullum-agent-copy", body: message.body.slice(index), id: (message.id || message._id || "secullum-agent-copy") + "-copy" };
+            if (before.trim()) result.push({ ...message, body: before });
+            result.push(copy);
+            continue;
+          }
+        }
+        result.push(message);
+      }
+      return result;
+    } catch (error) {
+      console.error("[SecullumWidget] Falha ao preparar as mensagens; exibindo sem personalização.", error);
+      return input;
+    }
+  };
   window.__SecullumObserveAgentMessages = (messages, send, refresh) => {
+    if (!Array.isArray(messages)) return;
+    try { observeAgentMessages(messages, send, refresh); } catch (error) {
+      console.error("[SecullumWidget] Falha ao acompanhar mensagens do atendente", error);
+    }
+  };
+  const observeAgentMessages = (messages, send, refresh) => {
     for (const copy of messages.filter((message) => message.type === "secullum-agent-copy")) {
       const key = queueKey(copy);
       let queue = agentQueues.get(key);
@@ -48,7 +138,7 @@
       const agentArrived = arrived.some((message) => {
         const name = typeof message.name === "string" ? message.name.trim() : "";
         return !message.out && message.type !== "comment" && message.type !== "secullum-agent-copy"
-          && message.ia_ai !== true && name && name.toLocaleLowerCase("pt-BR") !== "assistente virtual"
+          && message.is_ai !== true && message.ia_ai !== true && name && name.toLocaleLowerCase("pt-BR") !== "assistente virtual"
           && (!copy.chat_id || !message.chat_id || copy.chat_id === message.chat_id)
           && Date.parse(message.created_at) >= queue.since;
       });
@@ -168,41 +258,33 @@
         return input.slice(0, index) + injected + input.slice(index + anchor.length);
       };
       try {
-      source = injectOnce(
-        source,
-        'Le=({messages:e,loading:t=!1,loadingMore:n=!1,hasMoreMessages:r=!1,isTyping:i=!1,primaryColor:o,onLoadMore:a,onSelectOption:s,onRetryMessage:l,footer:c,optionsLocked:u=!1})=>{const',
-        'Le=({messages:e,loading:t=!1,loadingMore:n=!1,hasMoreMessages:r=!1,isTyping:i=!1,primaryColor:o,onLoadMore:a,onSelectOption:s,onRetryMessage:l,footer:c,optionsLocked:u=!1,onSendMessage:z})=>{e=e.filter(e=>{if("comment"!==e.type)return!0;"string"==typeof e.body&&window.__SecullumCommentBodies.add(e.body);return!1});e=e.flatMap(e=>{if(!e.out&&"string"==typeof e.body){const t=e.body.indexOf("Olá, a assistente virtual me orientou a enviar esta mensagem para detalhar " + "o caso.");if(t>=0){const n=e.body.slice(0,t),r={...e,type:"secullum-agent-copy",body:e.body.slice(t),id:(e.id||e._id||"secullum-agent-copy")+"-copy"};return n.trim()?[{...e,body:n},r]:[r]}}return[e]});const[__secullumRevision,__secullumRefresh]=(0,x.useState)(0);(0,x.useEffect)(()=>{window.__SecullumObserveAgentMessages(e,z,()=>__secullumRefresh(e=>e+1))},[e,z]);const',
-      );
-      source = injectOnce(
-        source,
-        'e.map((e,t)=>(0,w.jsx)(Se,{message:e,primaryColor:o,onSelectOption:s,onRetry:l,optionsEnabled:t===v}',
-        'e.map((e,t)=>(0,w.jsx)(Se,{message:e,primaryColor:o,onSelectOption:s,onRetry:l,onSendToAgent:z,optionsEnabled:t===v}',
-      );
-      source = injectOnce(
-        source,
-        'var Se=({message:e,primaryColor:t,onSelectOption:n,onRetry:r,optionsEnabled:i=!0})=>{const{t:o}=S(),',
-        'const __secullumMarkdown=(value,color="#2563eb",background="#f1f1f1",embedLinks=!1)=>{const escapeHtml=(text)=>String(text).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/\\x27/g,"&#39;"),renderInline=(text)=>{let rendered=escapeHtml(text).replace(/\\*\\*(.+?)\\*\\*/g,"<strong>$1</strong>").replace(/__(.+?)__/g,"<strong>$1</strong>").replace(/\\*(.+?)\\*/g,"<em>$1</em>").replace(/_(.+?)_/g,"<em>$1</em>");if(embedLinks){rendered=rendered.replace(/https?:\\/\\/[^\\s<]+/g,(url)=>`<span style="display:block;margin:5px 0;overflow:hidden"><style>@media (prefers-reduced-motion:no-preference){.secullum-link-card summary,.secullum-link-card a,.secullum-link-card span[data-link-toggle]{transition:color .42s ease,background-color .42s ease,border-color .42s ease}.secullum-link-card .secullum-link-preview{display:grid;grid-template-rows:0fr;width:0;opacity:0;transform:translateY(-6px);transition:grid-template-rows .8s cubic-bezier(.22,.61,.36,1),width .8s cubic-bezier(.22,.61,.36,1),opacity .55s ease,transform .8s cubic-bezier(.22,.61,.36,1)}.secullum-link-card .secullum-link-preview-inner{overflow:hidden}.secullum-link-card[open] .secullum-link-preview{grid-template-rows:1fr;width:min(560px,60vw);opacity:1;transform:translateY(0)}.secullum-link-card summary:focus-visible{outline:2px solid #2563eb;outline-offset:3px;border-radius:4px}}@media (prefers-reduced-motion:reduce){.secullum-link-card .secullum-link-preview{display:block;width:min(560px,60vw);opacity:1;transform:none}.secullum-link-card .secullum-link-preview-inner{overflow:visible}}</style><details class="secullum-link-card" style="display:inline-block;width:fit-content;max-width:100%;margin:0;border:1px solid #e5e7eb;border-radius:6px;padding:6px 8px" ontoggle="const b=this.querySelector(\\x27[data-link-toggle]\\x27);if(b)b.textContent=this.open?\\x27Ocultar\\x27:\\x27Visualizar\\x27;const p=this.querySelector(\\x27.secullum-link-preview\\x27);if(p)p.setAttribute(\\x27aria-hidden\\x27,String(!this.open))"><summary aria-label="Opções para visualizar o link" style="display:flex;align-items:center;gap:8px;list-style:none;cursor:pointer;flex-wrap:nowrap"><a href="${url}" target="_blank" rel="noopener noreferrer" aria-label="Abrir link ${url}" onclick="event.stopPropagation()" onmouseover="this.style.color=\\x27#1d4ed8\\x27" onmouseout="this.style.color=\\x27${color}\\x27" style="min-width:0;flex:1 1 auto;max-width:none;overflow-wrap:normal;word-break:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${color};font-size:13px;font-weight:500;text-decoration:underline">${url}</a><span data-link-actions style="display:inline-flex;flex:0 0 auto;align-items:center;gap:6px;white-space:nowrap"><span data-link-toggle role="button" aria-label="Visualizar link incorporado" style="display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border:1px dotted #93c5fd;border-radius:5px;background:#f8fafc;color:${color};font-size:11px;font-weight:600;line-height:16px">Visualizar</span><a href="${url}" target="_blank" rel="noopener noreferrer" aria-label="Abrir link em nova aba" onclick="event.stopPropagation()" style="display:inline-flex;align-items:center;padding:3px 7px;border:1px dotted #cbd5e1;border-radius:5px;background:#fff;color:${color};font-size:11px;font-weight:600;line-height:16px;text-decoration:none">Abrir</a></span></summary><div class="secullum-link-preview" aria-hidden="true"><div class="secullum-link-preview-inner"><iframe src="${url}" title="Visualização incorporada de ${url}" loading="lazy" allow="fullscreen" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation-by-user-activation" style="display:block;width:100%;height:320px;margin-top:8px;border:1px solid #e5e7eb;border-radius:6px;background:white"></iframe></div></div></details></span>`)}return rendered};return String(value??"").split(/\\r?\\n/).map((line)=>{const heading=line.match(/^(#{1,6})\\s+(.+)$/);if(heading){const level=heading[1].length;const sizes={1:"20px",2:"18px",3:"16px",4:"15px",5:"14px",6:"14px"};return `<h${level} style="margin:6px 0 2px;font-size:${sizes[level]};font-weight:700;line-height:1.15;color:${color}">${renderInline(heading[2])}</h${level}>`}const checklist=line.match(/^\\s*[-*]\\s+\\[([ xX])\\]\\s+(.+)$/);if(checklist){const isChecked="x"===checklist[1].toLowerCase(),checked=isChecked?"true":"false",textStyle=isChecked?"opacity:.65":"";return `<label style="display:flex;align-items:flex-start;gap:7px;margin:2px 0;cursor:pointer;line-height:18px"><div role="checkbox" tabindex="0" aria-checked="${checked}" onclick="this.classList.toggle(\\x27checked\\x27);this.setAttribute(\\x27aria-checked\\x27,this.classList.contains(\\x27checked\\x27));this.textContent=this.classList.contains(\\x27checked\\x27)?\\x27✓\\x27:\\x27\\x27;this.style.backgroundColor=this.classList.contains(\\x27checked\\x27)?\\x27${color}\\x27:\\x27${background}\\x27;this.nextElementSibling.style.opacity=this.classList.contains(\\x27checked\\x27)?\\x27.65\\x27:\\x271\\x27" onkeydown="if(event.key===\\x27Enter\\x27||event.key===\\x27 \\x27){event.preventDefault();this.click()}" style="display:flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 auto;margin:1px 0 0;border:1px solid ${color};border-radius:4px;background:${isChecked?color:background};color:white;font-size:11px;font-weight:700;line-height:1;cursor:pointer;user-select:none">${isChecked?"✓":""}</div><span style="${textStyle}">${renderInline(checklist[2])}</span></label>`}return renderInline(line)}).join("<br>")};var Se=({message:e,primaryColor:t,onSelectOption:n,onRetry:r,optionsEnabled:i=!0})=>{const{t:o}=S(),',
-      );
-      source = injectOnce(
-        source,
-        'Se=({message:e,primaryColor:t,onSelectOption:n,onRetry:r,optionsEnabled:i=!0})=>{const{t:o}=S(),',
-        'Se=({message:e,primaryColor:t,onSelectOption:n,onRetry:r,onSendToAgent:__secullumSend,optionsEnabled:i=!0})=>{if("secullum-agent-copy"===e.type){const __secullumText=e.body,__secullumButtonStyle={padding:"7px 10px",border:"1px solid #d1d5db",borderRadius:"6px",background:"white",color:"#293239",fontSize:"13px",fontWeight:500,fontFamily:"Be Vietnam Pro, sans-serif",lineHeight:"18px",cursor:"pointer"},__secullumSendButtonStyle={...__secullumButtonStyle,background:t,color:"white",borderColor:t};return(0,w.jsxs)("div",{style:{display:"flex",justifyContent:"flex-start",marginBottom:"12px"},children:[(0,w.jsx)("div",{style:{maxWidth:"75%",border:"1px dashed #cbd5e1",borderRadius:8,borderTopLeftRadius:2,padding:"12px",backgroundColor:"#f8fafc",color:"#293239",fontSize:"14px",lineHeight:"20px",whiteSpace:"pre-wrap",wordBreak:"break-word"},children:[(0,w.jsx)("div",{style:{fontSize:"12px",fontWeight:600,color:"#475569",marginBottom:"6px"},children:"Mensagem para enviar"}),(0,w.jsx)("div",{children:__secullumText}),(0,w.jsxs)("div",{style:{display:"flex",gap:"8px",marginTop:"10px",flexWrap:"wrap"},children:[(0,w.jsx)("button",{type:"button",style:__secullumButtonStyle,onClick:async e=>{const button=e.currentTarget;try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(__secullumText);else{const area=document.createElement("textarea");area.value=__secullumText;area.style.position="fixed";area.style.opacity="0";document.body.appendChild(area);area.select();try{if(!document.execCommand("copy"))throw Error("Clipboard indisponível")}finally{area.remove()}}button.textContent="Copiado";setTimeout(()=>{button.textContent="Copiar texto"},1500)}catch(error){console.error("[SecullumWidget] Falha ao copiar mensagem",error)}},children:"Copiar texto"}),"idle"===window.__SecullumAgentStatus(e)?(0,w.jsx)("button",{type:"button",style:__secullumSendButtonStyle,onClick:()=>window.__SecullumQueueAgentMessage(e),children:"Enviar para atendente"}):"waiting"===window.__SecullumAgentStatus(e)?(0,w.jsxs)("div",{role:"status","aria-live":"polite",style:{display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",textAlign:"center",gap:"8px",flexBasis:"100%",boxSizing:"border-box",padding:"12px",border:"1px solid #bfdbfe",borderRadius:"8px",background:"#eff6ff",color:"#1e40af",whiteSpace:"normal"},children:[(0,w.jsx)("svg",{width:20,height:20,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:1.7,strokeLinecap:"round",strokeLinejoin:"round","aria-hidden":true,style:{flexShrink:0,marginTop:"1px"},children:[(0,w.jsx)("circle",{cx:12,cy:12,r:9}),(0,w.jsx)("path",{d:"M12 7v5l3 2"})]}),(0,w.jsxs)("div",{style:{minWidth:0},children:[(0,w.jsx)("div",{style:{fontSize:"13px",fontWeight:600,lineHeight:"20px"},children:"Aguardando atendente"}),(0,w.jsx)("div",{style:{fontSize:"12px",fontWeight:400,lineHeight:"18px",marginTop:"2px",color:"#475569"},children:"Sua mensagem será enviada automaticamente assim que um atendente responder."})]})]}):(0,w.jsx)("span",{role:"status",style:{fontSize:"12px",color:"#475569"},children:({scheduled:"Atendente respondeu. Enviando em instantes...",waiting:"Será enviada quando o chat for assumido",sending:"Enviando...",sent:"Enviado",error:"Falha ao enviar. Copie o texto para enviar manualmente."})[window.__SecullumAgentStatus(e)]})]})]})]})}const{t:o}=S(),',
-      );
-      source = injectOnce(
-        source,
-        'dangerouslySetInnerHTML:{__html:we("string"==typeof e.body?e.body:JSON.stringify(e.body),a?l:"#2563eb")}',
-        'dangerouslySetInnerHTML:{__html:__secullumMarkdown("string"==typeof e.body?e.body:JSON.stringify(e.body),t,a?t:"#f1f1f1",!a&&"comment"!==e.type&&"secullum-agent-copy"!==e.type)}',
-      );
-      source = injectOnce(
-        source,
-        'Le,{messages:Ze,loading:a,loadingMore:s,hasMoreMessages:l,onLoadMore:c,isTyping:d,primaryColor:n.primary_color,onRetryMessage:v,onSelectOption:',
-        'Le,{messages:Ze,loading:a,loadingMore:s,hasMoreMessages:l,onLoadMore:c,isTyping:d,primaryColor:n.primary_color,onRetryMessage:v,onSendMessage:b,onSelectOption:',
-      );
-      source = injectOnce(
-        source,
-        '}(e.last_message||""));return',
-        '}((window.__SecullumIsCommentPreview(e)?"":e.last_message)||""));return',
-      );
+      const injections = [
+        [
+          'Fe=({messages:e,loading:t=!1,loadingMore:n=!1,hasMoreMessages:r=!1,isTyping:i=!1,primaryColor:o,onLoadMore:a,onSelectOption:s,onRetryMessage:l,footer:c,optionsLocked:u=!1})=>{const',
+          'Fe=({messages:__secullumRaw,loading:t=!1,loadingMore:n=!1,hasMoreMessages:r=!1,isTyping:i=!1,primaryColor:o,onLoadMore:a,onSelectOption:s,onRetryMessage:l,footer:c,optionsLocked:u=!1,onSendMessage:z})=>{const[__secullumRevision,__secullumRefresh]=(0,C.useState)(0),e=(0,C.useMemo)(()=>window.__SecullumTransformMessages(__secullumRaw),[__secullumRaw]);(0,C.useEffect)(()=>{window.__SecullumObserveAgentMessages(e,z,()=>__secullumRefresh(t=>t+1))},[e,z]);const',
+        ],
+        [
+          'e.map((e,t)=>(0,T.jsx)(Re,{message:e,primaryColor:o,onSelectOption:s,onRetry:l,optionsEnabled:t===v}',
+          'e.map((e,t)=>(0,T.jsx)(Re,{message:e,primaryColor:o,onSelectOption:s,onRetry:l,onSendToAgent:z,optionsEnabled:t===v}',
+        ],
+        [
+          'var Re=({message:e,primaryColor:t,onSelectOption:n,onRetry:r,optionsEnabled:i=!0})=>{const{t:o}=R(),',
+          'const __secullumMarkdown=(value,color="#2563eb",background="#f1f1f1",embedLinks=!1)=>{const escapeHtml=(text)=>String(text).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/\\x27/g,"&#39;"),renderInline=(text)=>{let rendered=escapeHtml(text).replace(/\\*\\*(.+?)\\*\\*/g,"<strong>$1</strong>").replace(/__(.+?)__/g,"<strong>$1</strong>").replace(/\\*(.+?)\\*/g,"<em>$1</em>").replace(/_(.+?)_/g,"<em>$1</em>");if(embedLinks){rendered=rendered.replace(/https?:\\/\\/[^\\s<]+/g,(url)=>`<span style="display:block;margin:5px 0;overflow:hidden"><style>@media (prefers-reduced-motion:no-preference){.secullum-link-card summary,.secullum-link-card a,.secullum-link-card span[data-link-toggle]{transition:color .42s ease,background-color .42s ease,border-color .42s ease}.secullum-link-card .secullum-link-preview{display:grid;grid-template-rows:0fr;width:0;opacity:0;transform:translateY(-6px);transition:grid-template-rows .8s cubic-bezier(.22,.61,.36,1),width .8s cubic-bezier(.22,.61,.36,1),opacity .55s ease,transform .8s cubic-bezier(.22,.61,.36,1)}.secullum-link-card .secullum-link-preview-inner{overflow:hidden}.secullum-link-card[open] .secullum-link-preview{grid-template-rows:1fr;width:min(560px,60vw);opacity:1;transform:translateY(0)}.secullum-link-card summary:focus-visible{outline:2px solid #2563eb;outline-offset:3px;border-radius:4px}}@media (prefers-reduced-motion:reduce){.secullum-link-card .secullum-link-preview{display:block;width:min(560px,60vw);opacity:1;transform:none}.secullum-link-card .secullum-link-preview-inner{overflow:visible}}</style><details class="secullum-link-card" style="display:inline-block;width:fit-content;max-width:100%;margin:0;border:1px solid #e5e7eb;border-radius:6px;padding:6px 8px" ontoggle="const b=this.querySelector(\\x27[data-link-toggle]\\x27);if(b)b.textContent=this.open?\\x27Ocultar\\x27:\\x27Visualizar\\x27;const p=this.querySelector(\\x27.secullum-link-preview\\x27);if(p)p.setAttribute(\\x27aria-hidden\\x27,String(!this.open))"><summary aria-label="Opções para visualizar o link" style="display:flex;align-items:center;gap:8px;list-style:none;cursor:pointer;flex-wrap:nowrap"><a href="${url}" target="_blank" rel="noopener noreferrer" aria-label="Abrir link ${url}" onclick="event.stopPropagation()" onmouseover="this.style.color=\\x27#1d4ed8\\x27" onmouseout="this.style.color=\\x27${color}\\x27" style="min-width:0;flex:1 1 auto;max-width:none;overflow-wrap:normal;word-break:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${color};font-size:13px;font-weight:500;text-decoration:underline">${url}</a><span data-link-actions style="display:inline-flex;flex:0 0 auto;align-items:center;gap:6px;white-space:nowrap"><span data-link-toggle role="button" aria-label="Visualizar link incorporado" style="display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border:1px dotted #93c5fd;border-radius:5px;background:#f8fafc;color:${color};font-size:11px;font-weight:600;line-height:16px">Visualizar</span><a href="${url}" target="_blank" rel="noopener noreferrer" aria-label="Abrir link em nova aba" onclick="event.stopPropagation()" style="display:inline-flex;align-items:center;padding:3px 7px;border:1px dotted #cbd5e1;border-radius:5px;background:#fff;color:${color};font-size:11px;font-weight:600;line-height:16px;text-decoration:none">Abrir</a></span></summary><div class="secullum-link-preview" aria-hidden="true"><div class="secullum-link-preview-inner"><iframe src="${url}" title="Visualização incorporada de ${url}" loading="lazy" allow="fullscreen" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation-by-user-activation" style="display:block;width:100%;height:320px;margin-top:8px;border:1px solid #e5e7eb;border-radius:6px;background:white"></iframe></div></div></details></span>`)}return rendered};return String(value??"").split(/\\r?\\n/).map((line)=>{const heading=line.match(/^(#{1,6})\\s+(.+)$/);if(heading){const level=heading[1].length;const sizes={1:"20px",2:"18px",3:"16px",4:"15px",5:"14px",6:"14px"};return `<h${level} style="margin:6px 0 2px;font-size:${sizes[level]};font-weight:700;line-height:1.15;color:${color}">${renderInline(heading[2])}</h${level}>`}const checklist=line.match(/^\\s*[-*]\\s+\\[([ xX])\\]\\s+(.+)$/);if(checklist){const isChecked="x"===checklist[1].toLowerCase(),checked=isChecked?"true":"false",textStyle=isChecked?"opacity:.65":"";return `<label style="display:flex;align-items:flex-start;gap:7px;margin:2px 0;cursor:pointer;line-height:18px"><div role="checkbox" tabindex="0" aria-checked="${checked}" onclick="this.classList.toggle(\\x27checked\\x27);this.setAttribute(\\x27aria-checked\\x27,this.classList.contains(\\x27checked\\x27));this.textContent=this.classList.contains(\\x27checked\\x27)?\\x27✓\\x27:\\x27\\x27;this.style.backgroundColor=this.classList.contains(\\x27checked\\x27)?\\x27${color}\\x27:\\x27${background}\\x27;this.nextElementSibling.style.opacity=this.classList.contains(\\x27checked\\x27)?\\x27.65\\x27:\\x271\\x27" onkeydown="if(event.key===\\x27Enter\\x27||event.key===\\x27 \\x27){event.preventDefault();this.click()}" style="display:flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 auto;margin:1px 0 0;border:1px solid ${color};border-radius:4px;background:${isChecked?color:background};color:white;font-size:11px;font-weight:700;line-height:1;cursor:pointer;user-select:none">${isChecked?"✓":""}</div><span style="${textStyle}">${renderInline(checklist[2])}</span></label>`}return renderInline(line)}).join("<br>")};class __SecullumBoundary extends C.Component{constructor(e){super(e);this.state={failed:!1,message:e.message}}static getDerivedStateFromError(){return{failed:!0}}static getDerivedStateFromProps(e,t){return e.message!==t.message?{failed:!1,message:e.message}:null}componentDidCatch(e){console.error("[SecullumWidget] Falha ao renderizar mensagem; ela foi ocultada para não derrubar o chat.",e)}render(){return this.state.failed?null:this.props.children}}const __SecullumCopy=({message:e,primaryColor:t})=>{const __secullumText=e.body,__secullumButtonStyle={padding:"7px 10px",border:"1px solid #d1d5db",borderRadius:"6px",background:"white",color:"#293239",fontSize:"13px",fontWeight:500,fontFamily:"Be Vietnam Pro, sans-serif",lineHeight:"18px",cursor:"pointer"},__secullumSendButtonStyle={...__secullumButtonStyle,background:t,color:"white",borderColor:t};return(0,T.jsxs)("div",{style:{display:"flex",justifyContent:"flex-start",marginBottom:"12px"},children:[(0,T.jsx)("div",{style:{maxWidth:"75%",border:"1px dashed #cbd5e1",borderRadius:8,borderTopLeftRadius:2,padding:"12px",backgroundColor:"#f8fafc",color:"#293239",fontSize:"14px",lineHeight:"20px",whiteSpace:"pre-wrap",wordBreak:"break-word"},children:[(0,T.jsx)("div",{style:{fontSize:"12px",fontWeight:600,color:"#475569",marginBottom:"6px"},children:"Mensagem para enviar"}),(0,T.jsx)("div",{children:__secullumText}),(0,T.jsxs)("div",{style:{display:"flex",gap:"8px",marginTop:"10px",flexWrap:"wrap"},children:[(0,T.jsx)("button",{type:"button",style:__secullumButtonStyle,onClick:async e=>{const button=e.currentTarget;try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(__secullumText);else{const area=document.createElement("textarea");area.value=__secullumText;area.style.position="fixed";area.style.opacity="0";document.body.appendChild(area);area.select();try{if(!document.execCommand("copy"))throw Error("Clipboard indisponível")}finally{area.remove()}}button.textContent="Copiado";setTimeout(()=>{button.textContent="Copiar texto"},1500)}catch(error){console.error("[SecullumWidget] Falha ao copiar mensagem",error)}},children:"Copiar texto"}),"idle"===window.__SecullumAgentStatus(e)?(0,T.jsx)("button",{type:"button",style:__secullumSendButtonStyle,onClick:()=>window.__SecullumQueueAgentMessage(e),children:"Enviar para atendente"}):"waiting"===window.__SecullumAgentStatus(e)?(0,T.jsxs)("div",{role:"status","aria-live":"polite",style:{display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",textAlign:"center",gap:"8px",flexBasis:"100%",boxSizing:"border-box",padding:"12px",border:"1px solid #bfdbfe",borderRadius:"8px",background:"#eff6ff",color:"#1e40af",whiteSpace:"normal"},children:[(0,T.jsx)("svg",{width:20,height:20,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:1.7,strokeLinecap:"round",strokeLinejoin:"round","aria-hidden":true,style:{flexShrink:0,marginTop:"1px"},children:[(0,T.jsx)("circle",{cx:12,cy:12,r:9}),(0,T.jsx)("path",{d:"M12 7v5l3 2"})]}),(0,T.jsxs)("div",{style:{minWidth:0},children:[(0,T.jsx)("div",{style:{fontSize:"13px",fontWeight:600,lineHeight:"20px"},children:"Aguardando atendente"}),(0,T.jsx)("div",{style:{fontSize:"12px",fontWeight:400,lineHeight:"18px",marginTop:"2px",color:"#475569"},children:"Sua mensagem será enviada automaticamente assim que um atendente responder."})]})]}):(0,T.jsx)("span",{role:"status",style:{fontSize:"12px",color:"#475569"},children:({scheduled:"Atendente respondeu. Enviando em instantes...",waiting:"Será enviada quando o chat for assumido",sending:"Enviando...",sent:"Enviado",error:"Falha ao enviar. Copie o texto para enviar manualmente."})[window.__SecullumAgentStatus(e)]})]})]})]})};var Re=(e)=>(0,T.jsx)(__SecullumBoundary,{message:e.message,children:"secullum-agent-copy"===e.message?.type?(0,T.jsx)(__SecullumCopy,e):(0,T.jsx)(__SecullumBase,e)});var __SecullumBase=({message:e,primaryColor:t,onSelectOption:n,onRetry:r,optionsEnabled:i=!0})=>{const{t:o}=R(),',
+        ],
+        [
+          'dangerouslySetInnerHTML:{__html:Te("string"==typeof e.body?e.body:JSON.stringify(e.body),a?l:"#2563eb")}',
+          'dangerouslySetInnerHTML:{__html:__secullumMarkdown("string"==typeof e.body?e.body:JSON.stringify(e.body),t,a?t:"#f1f1f1",!a&&"comment"!==e.type&&"secullum-agent-copy"!==e.type)}',
+        ],
+        [
+          'Fe,{messages:tt,loading:a,loadingMore:s,hasMoreMessages:l,onLoadMore:c,isTyping:d,primaryColor:n.primary_color,onRetryMessage:v,onSelectOption:',
+          'Fe,{messages:tt,loading:a,loadingMore:s,hasMoreMessages:l,onLoadMore:c,isTyping:d,primaryColor:n.primary_color,onRetryMessage:v,onSendMessage:b,onSelectOption:',
+        ],
+        [
+          '}(e.last_message||""));return',
+          '}((window.__SecullumIsCommentPreview(e)?"":e.last_message)||""));return',
+        ],
+      ];
+      for (const [anchor, injected] of injections) source = injectOnce(source, anchor, injected);
       } catch (error) {
         return loadVanillaWidget(error);
       }
@@ -799,9 +881,21 @@
   };
 
   // Só inicia quando o DOM está disponível, inclusive se o script carregar após esse evento.
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => initialize(), { once: true });
-  } else {
-    initialize();
-  }
+  const iniciaAntigo = () => {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => initialize(), { once: true });
+    } else {
+      initialize();
+    }
+  };
+  sorteiaWidget().then((r) => {
+    window.__BiaWidgetSorteio = r;
+    if (r.qual === "novo") {
+      delete window.__SecullumWidget;   // o antigo não roda nesta página
+      carregaNovo(() => { avisaVisto("antigo", false, "falha_novo"); window.__SecullumWidget = state; iniciaAntigo(); });
+    } else {
+      iniciaAntigo();
+    }
+    avisaVisto(r.qual, r.pessoa, r.motivo);
+  }, () => iniciaAntigo());
 })();
