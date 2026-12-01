@@ -29,19 +29,56 @@
       else fetch(url, { method: "POST", body: corpo, mode: "no-cors", keepalive: true }).catch(() => {});
     } catch {}
   };
+  // 01/12 (dono: "a galera da empresa tem que ver, no Tecnoponto e no Secullum"): é da equipe quem está logado com e-mail
+  // @tecnoponto.com (texto da página, ou o login guardado no navegador, inclusive dentro do token). Nada sai daqui: só
+  // "equipe=1" vai pro servidor, e só vale com o modo "Só pra equipe" ligado no painel.
+  const RE_EQUIPE = /[\w.+-]+@tecnoponto\.com(?:\.br)?\b/i;
+  const ehEquipe = () => {
+    try { if (RE_EQUIPE.test((document.body && document.body.innerText) || "")) return true; } catch {}
+    for (const st of [window.localStorage, window.sessionStorage]) {
+      try {
+        for (let i = 0; i < st.length; i++) {
+          let v = st.getItem(st.key(i)) || "";
+          if (v.length > 50000) continue;
+          if (RE_EQUIPE.test(v)) return true;
+          for (const parte of v.match(/eyJ[\w-]+\.([\w-]+)/g) || []) {
+            try {
+              const corpo = parte.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+              if (RE_EQUIPE.test(decodeURIComponent(escape(atob(corpo))))) return true;
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+    return false;
+  };
+  // A página pode ainda estar carregando o login: procura por até ~2,5 s (o mesmo tempo da resposta do servidor).
+  const esperaEquipe = async () => {
+    for (let k = 0; k < 9; k++) {
+      if (ehEquipe()) return true;
+      await new Promise((ok) => setTimeout(ok, 300));
+    }
+    return ehEquipe();
+  };
   const sorteiaWidget = async () => {
     const forcado = new URLSearchParams(window.location.search).get("widget");
     if (forcado === "novo" || forcado === "antigo") return { qual: forcado, motivo: "forcado" };
     if (options.sorteio === "false") return { qual: "antigo", motivo: "desligado" };
     let percent = null;
     try {
+      // 01/12: a equipe usa a página /suporte (Tecnoponto) ou entra com e-mail @tecnoponto.com (Tecnoponto e Secullum)
+      const params = [];
+      if (/^\/suporte(?:\/|$)/.test(window.location.pathname)) params.push("pagina=suporte");
+      if (await esperaEquipe()) params.push("equipe=1");
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 2500);
-      // 01/12: a equipe usa a página /suporte; no modo teste ela vê a Bia em qualquer internet
-      const pagina = /^\/suporte(?:\/|$)/.test(window.location.pathname) ? "?pagina=suporte" : "";
-      const r = await fetch(BIA_SERVIDOR + "/tecnoponto-ia/sim/widget/sorteio" + pagina, { signal: ctrl.signal, credentials: "omit", cache: "no-store" });
+      const r = await fetch(BIA_SERVIDOR + "/tecnoponto-ia/sim/widget/sorteio" + (params.length ? "?" + params.join("&") : ""), { signal: ctrl.signal, credentials: "omit", cache: "no-store" });
       clearTimeout(t);
-      if (r.ok) percent = Number((await r.json()).percent);
+      if (r.ok) {
+        const d = await r.json();
+        percent = Number(d.percent);
+        window.__BIA_MODO_TESTE = !!d.so_eu;   // a faixa "Modo teste" no chat da Bia
+      }
     } catch {}
     if (!Number.isFinite(percent)) return { qual: "antigo", motivo: "sem_servidor" };
     if (percent <= 0) return { qual: "antigo", motivo: "zero" };
@@ -879,7 +916,23 @@
       initialize();
     }
   };
-  sorteiaWidget().then((r) => {
+  // 01/12 (dono: "no Tecnoponto, o widget só aparece depois de passar do login"): na tela de entrada o sistema (Flutter)
+  // não chama a API; o widget espera a 1ª chamada pra api…tecnopontonuvem.com (o mesmo critério da extensão pra
+  // reconhecer a tela de login). Em outro site (Secullum, que já abre logado) segue na hora.
+  const ehApiDoSistema = (url) => {
+    try { const h = new URL(url).hostname.toLowerCase(); return /(^|\.)tecnopontonuvem\.com$/.test(h) && !h.startsWith("web."); } catch { return false; }
+  };
+  const esperaLogin = () => new Promise((pronto) => {
+    if (!/(^|\.)tecnopontonuvem\.com$/i.test(window.location.hostname) || options.esperaLogin === "false") return pronto();
+    let feito = false, obs = null;
+    const fim = () => { if (feito) return; feito = true; try { obs && obs.disconnect(); } catch {} pronto(); };
+    try {
+      if (performance.getEntriesByType("resource").some((e) => ehApiDoSistema(e.name))) return fim();
+      obs = new PerformanceObserver((lista) => { if (lista.getEntries().some((e) => ehApiDoSistema(e.name))) fim(); });
+      obs.observe({ type: "resource", buffered: true });
+    } catch { fim(); }   // navegador sem esse recurso: não esconde o chat
+  });
+  esperaLogin().then(sorteiaWidget).then((r) => {
     window.__BiaWidgetSorteio = r;
     if (r.qual === "novo") {
       delete window.__SecullumWidget;   // o antigo não roda nesta página
