@@ -29,55 +29,44 @@
       else fetch(url, { method: "POST", body: corpo, mode: "no-cors", keepalive: true }).catch(() => {});
     } catch {}
   };
-  // 01/12 (dono: "a galera da empresa tem que ver, no Tecnoponto e no Secullum"): é da equipe quem está logado com e-mail
-  // @tecnoponto.com (texto da página, ou o login guardado no navegador, inclusive dentro do token). Nada sai daqui: só
-  // "equipe=1" vai pro servidor, e só vale com o modo "Só pra equipe" ligado no painel.
-  const RE_EQUIPE = /[\w.+-]+@tecnoponto\.com(?:\.br)?\b/i;
-  const ehEquipe = () => {
-    try { if (RE_EQUIPE.test((document.body && document.body.innerText) || "")) return true; } catch {}
-    for (const st of [window.localStorage, window.sessionStorage]) {
-      try {
-        for (let i = 0; i < st.length; i++) {
-          let v = st.getItem(st.key(i)) || "";
-          if (v.length > 50000) continue;
-          if (RE_EQUIPE.test(v)) return true;
-          for (const parte of v.match(/eyJ[\w-]+\.([\w-]+)/g) || []) {
-            try {
-              const corpo = parte.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
-              if (RE_EQUIPE.test(decodeURIComponent(escape(atob(corpo))))) return true;
-            } catch {}
-          }
-        }
-      } catch {}
-    }
-    return false;
-  };
-  // A página pode ainda estar carregando o login: procura por até ~2,5 s (o mesmo tempo da resposta do servidor).
-  const esperaEquipe = async () => {
-    for (let k = 0; k < 9; k++) {
-      if (ehEquipe()) return true;
-      await new Promise((ok) => setTimeout(ok, 300));
-    }
-    return ehEquipe();
-  };
+  // 02/12 (dono: "deixa o do Tiflux pros outros; o da Bia somente pra mim e pro meu colega"): só vê a Bia o computador
+  // LIBERADO no painel (aba Configurar → "Liberar um computador"). O painel dá um link com ?bia_maquina=<chave>: abrindo
+  // ele uma vez, a chave fica guardada só neste navegador e sai do endereço. E-mail da empresa, página do suporte e
+  // internet da empresa NÃO contam mais (os outros técnicos usam os mesmos). Sem chave = widget do Tiflux.
+  const CHAVE_MAQUINA = "bia:maquina";
+  const chaveMaquina = (() => {
+    try {
+      const u = new URL(window.location.href);
+      const nova = u.searchParams.get("bia_maquina");
+      if (nova !== null) {
+        if (/^[\w-]{20,80}$/.test(nova)) window.localStorage.setItem(CHAVE_MAQUINA, nova);
+        else if (nova === "tirar") window.localStorage.removeItem(CHAVE_MAQUINA);
+        u.searchParams.delete("bia_maquina");
+        window.history.replaceState(window.history.state, "", u.pathname + u.search + u.hash);
+      }
+      return window.localStorage.getItem(CHAVE_MAQUINA) || "";
+    } catch { return ""; }
+  })();
+  let logado = false;   // no Tecnoponto: o sistema já fez as consultas de quem entrou (esperaLogin)
   const sorteiaWidget = async () => {
+    // ?widget=antigo força o antigo; ?widget=novo NÃO força mais (01/12: cliente nenhum pode abrir a Bia pelo endereço)
     const forcado = new URLSearchParams(window.location.search).get("widget");
-    if (forcado === "novo" || forcado === "antigo") return { qual: forcado, motivo: "forcado" };
+    if (forcado === "antigo") return { qual: "antigo", motivo: "forcado" };
     if (options.sorteio === "false") return { qual: "antigo", motivo: "desligado" };
     let percent = null;
     try {
-      // 01/12: a equipe usa a página /suporte (Tecnoponto) ou entra com e-mail @tecnoponto.com (Tecnoponto e Secullum)
-      const params = [];
-      if (/^\/suporte(?:\/|$)/.test(window.location.pathname)) params.push("pagina=suporte");
-      if (await esperaEquipe()) params.push("equipe=1");
+      // v=3 (02/12): só a chave do computador liberado conta (e-mail da empresa e página do suporte não valem mais)
+      const params = ["v=3"];
+      if (chaveMaquina) params.push("maquina=" + encodeURIComponent(chaveMaquina));
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 2500);
-      const r = await fetch(BIA_SERVIDOR + "/tecnoponto-ia/sim/widget/sorteio" + (params.length ? "?" + params.join("&") : ""), { signal: ctrl.signal, credentials: "omit", cache: "no-store" });
+      const r = await fetch(BIA_SERVIDOR + "/tecnoponto-ia/sim/widget/sorteio?" + params.join("&"), { signal: ctrl.signal, credentials: "omit", cache: "no-store" });
       clearTimeout(t);
       if (r.ok) {
         const d = await r.json();
         percent = Number(d.percent);
         window.__BIA_MODO_TESTE = !!d.so_eu;   // a faixa "Modo teste" no chat da Bia
+        window.__BIA_EQUIPE = !!d.so_eu;
       }
     } catch {}
     if (!Number.isFinite(percent)) return { qual: "antigo", motivo: "sem_servidor" };
@@ -927,8 +916,12 @@
     let feito = false, obs = null;
     const fim = () => { if (feito) return; feito = true; try { obs && obs.disconnect(); } catch {} pronto(); };
     try {
-      if (performance.getEntriesByType("resource").some((e) => ehApiDoSistema(e.name))) return fim();
-      obs = new PerformanceObserver((lista) => { if (lista.getEntries().some((e) => ehApiDoSistema(e.name))) fim(); });
+      // a tentativa de login já é 1 consulta (e senha errada, 1 ou 2): logado = 3 consultas diferentes ou mais
+      const vistas = new Set();
+      const conta = (lista) => { for (const e of lista) if (ehApiDoSistema(e.name)) vistas.add(e.name.split("?")[0]); if (vistas.size >= 3) { logado = true; fim(); } };
+      conta(performance.getEntriesByType("resource"));
+      if (feito) return;
+      obs = new PerformanceObserver((lista) => conta(lista.getEntries()));
       obs.observe({ type: "resource", buffered: true });
     } catch { fim(); }   // navegador sem esse recurso: não esconde o chat
   });
