@@ -240,11 +240,11 @@
   };
   window.__SecullumWidget = state;
   // 30/12: a resposta mandada pelo webhook pode não chegar em tempo real, e o widget oficial não busca de novo na aba
-  // que enviou. Depois do envio, busca as mensagens nos segundos abaixo (no máximo 5 consultas por mensagem; o Tiflux
+  // que enviou. Depois do envio, busca as mensagens nos segundos abaixo (no máximo 3 consultas por mensagem; o Tiflux
   // bloqueia com 429 quem pergunta demais). Para quando vem resposta depois da mensagem enviada, quando o cliente manda
   // outra (recomeça a contagem) ou quando a consulta falha (o widget devolve null, inclusive no 429). Com a aba
   // escondida não consulta. Não usa nada das outras personalizações: continua valendo se elas saírem do ar.
-  const CONSULTAS_MS = [8000, 12000, 18000, 28000, 45000];
+  const CONSULTAS_MS = [2000, 4000, 15000];
   const respondeu = (lista, clientMessageId) => {
     const minha = lista.find((m) => m.client_message_id === clientMessageId);
     const desde = minha && Date.parse(minha.created_at);
@@ -263,6 +263,7 @@
         if (document.hidden) return agenda(i + 1);
         let lista = null;
         try { lista = await carrega(); } catch {}
+        console.info(`[SecullumWidget] busca ${i + 1} de ${CONSULTAS_MS.length}: ${!lista ? "a consulta falhou" : respondeu(lista, clientMessageId) ? "resposta chegou" : "ainda sem resposta"}`);
         if (serie === consultas && lista && !respondeu(lista, clientMessageId)) agenda(i + 1);
       }, Math.max(0, inicio + CONSULTAS_MS[i] - Date.now()));
     };
