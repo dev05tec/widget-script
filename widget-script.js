@@ -245,21 +245,25 @@
   // outra (recomeça a contagem) ou quando a consulta falha (o widget devolve null, inclusive no 429). Com a aba
   // escondida não consulta. Não usa nada das outras personalizações: continua valendo se elas saírem do ar.
   const CONSULTAS_MS = [2000, 4000, 15000];
+  // os passos do fluxo do Tiflux não são resposta
+  const ehResposta = (m) => !m.out && m.type !== "comment"
+    && !/^\s*(fluxo_\d+|Enviar mensagem)\s*$/i.test(typeof m.body === "string" ? m.body : "");
   const respondeu = (lista, clientMessageId) => {
     const minha = lista.find((m) => m.client_message_id === clientMessageId);
     const desde = minha && Date.parse(minha.created_at);
-    return !!desde && lista.some((m) => !m.out && m.type !== "comment" && Date.parse(m.created_at) >= desde
-      // os passos do fluxo do Tiflux não são resposta
-      && !/^\s*(fluxo_\d+|Enviar mensagem)\s*$/i.test(typeof m.body === "string" ? m.body : ""));
+    return !!desde && lista.some((m) => ehResposta(m) && Date.parse(m.created_at) >= desde);
   };
   let consultas = 0;   // muda a cada envio: a série anterior para
-  const buscaDepoisDoEnvio = (clientMessageId, carrega) => {
+  const buscaDepoisDoEnvio = (clientMessageId, carrega, naTela) => {
     const serie = ++consultas;
+    // Se a resposta já chegou em tempo real, não consulta nada: mensagem nova na tela, que não é do cliente.
+    const antes = new Set(naTela().map((m) => m.id));
+    const jaNaTela = () => naTela().some((m) => !antes.has(m.id) && ehResposta(m));
     const inicio = Date.now();
     const agenda = (i) => {
       if (i >= CONSULTAS_MS.length) return;
       setTimeout(async () => {
-        if (serie !== consultas) return;
+        if (serie !== consultas || jaNaTela()) return;
         if (document.hidden) return agenda(i + 1);
         let lista = null;
         try { lista = await carrega(); } catch {}
@@ -353,7 +357,7 @@
       try {
         const enviado = 'Wo.emit({type:"message_sent",clientMessageId:n})';
         source = injectOnce(source, enviado,
-          "(window.__SecullumAfterSend&&window.__SecullumAfterSend(n,()=>U.current({silent:!0}))," + enviado + ")");
+          "(window.__SecullumAfterSend&&window.__SecullumAfterSend(n,()=>U.current({silent:!0}),()=>P.current)," + enviado + ")");
         window.__SecullumAfterSend = buscaDepoisDoEnvio;
         soBusca = source;
       } catch (error) {
