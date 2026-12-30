@@ -1154,6 +1154,51 @@
   };
 
   // Configura o chat.
+  // Retoques de visual (30/12): só uma folha de estilo dentro do widget; nada do bundle do Tiflux é alterado e não
+  // há código rodando depois. Se o Tiflux mudar o HTML, o seletor deixa de casar e fica o visual deles, sem quebrar.
+  // Desligue com data-estilo="false" na tag do script.
+  const initializeStyle = () => {
+    const startedAt = Date.now();
+    const wait = setInterval(() => {
+      const shadow = document.querySelector("#tiflux-widget-root")?.shadowRoot;
+      if (!shadow?.querySelector("#tiflux-widget-app")) {
+        if (Date.now() - startedAt >= 30000) clearInterval(wait);
+        return;
+      }
+      clearInterval(wait);
+      const style = document.createElement("style");
+      style.dataset.secullumEstilo = "true";
+      const painel = '#tiflux-widget-app > div:has(button[aria-label="Fechar"])';
+      style.textContent = `
+        ${painel} {
+          border-radius: 16px !important;
+          box-shadow: 0 18px 48px rgba(15,23,42,.18), 0 2px 8px rgba(15,23,42,.08), 0 0 0 1px rgba(15,23,42,.06) !important;
+        }
+        ${painel} > div:first-child { background: linear-gradient(180deg, #f3f7ff 0%, #ffffff 100%) !important; }
+        ${painel} button[aria-label="Expandir"]:hover,
+        ${painel} button[aria-label="Fechar"]:hover { background: rgba(15,23,42,.07) !important; color: #475569 !important; }
+        ${painel} [style*="border-radius: 8px 8px 2px"] {
+          border-radius: 14px 14px 4px 14px !important;
+          background-image: linear-gradient(145deg, rgba(255,255,255,.12), rgba(15,23,42,.08));
+          box-shadow: 0 1px 2px rgba(15,23,42,.14);
+        }
+        ${painel} [style*="border-radius: 2px 8px 8px"] {
+          border-radius: 4px 14px 14px 14px !important;
+          box-shadow: 0 1px 2px rgba(15,23,42,.07);
+        }
+        ${painel} [contenteditable="true"] { border-radius: 12px !important; transition: border-color .15s, box-shadow .15s; }
+        ${painel} [contenteditable="true"]:focus { border-color: #93b4f8 !important; box-shadow: 0 0 0 3px rgba(37,99,235,.14) !important; }
+        ${painel} button[type="button"][style*="border-radius: 3px"] { border-color: transparent !important; border-radius: 6px !important; }
+        ${painel} button[type="button"][style*="border-radius: 3px"]:hover { background: #eef2f8 !important; }
+        ${painel} * { scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }
+        /* link comprido: quebra dentro do balão em vez de passar da janela */
+        ${painel} .secullum-link-card summary { flex-wrap: wrap !important; }
+        ${painel} .secullum-link-card summary a { white-space: normal !important; overflow-wrap: anywhere !important; }
+      `;
+      shadow.appendChild(style);
+    }, 100);
+  };
+
   const initialize = async () => {
     let layoutStyle;
     try {
@@ -1191,6 +1236,7 @@
         initializeFloatingLauncher();
         if (options.layout !== "expanded" && options.drag !== "false") initializeDraggableLauncher();
         initializeEnterAnimations();
+        if (options.estilo !== "false") initializeStyle();
       }
       // Coloca um símbolo discreto no centro da borda superior do painel do widget.
       const addLocalMarker = ENABLE_EXTENSIONS && setInterval(() => {
