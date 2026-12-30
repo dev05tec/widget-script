@@ -239,6 +239,36 @@
     };
   };
   window.__SecullumWidget = state;
+  // 30/12: a resposta mandada pelo webhook pode não chegar em tempo real, e o widget oficial não busca de novo na aba
+  // que enviou. Depois do envio, busca as mensagens nos segundos abaixo (no máximo 5 consultas por mensagem; o Tiflux
+  // bloqueia com 429 quem pergunta demais). Para quando vem resposta depois da mensagem enviada, quando o cliente manda
+  // outra (recomeça a contagem) ou quando a consulta falha (o widget devolve null, inclusive no 429). Com a aba
+  // escondida não consulta. Não usa nada das outras personalizações: continua valendo se elas saírem do ar.
+  const CONSULTAS_MS = [8000, 12000, 18000, 28000, 45000];
+  const respondeu = (lista, clientMessageId) => {
+    const minha = lista.find((m) => m.client_message_id === clientMessageId);
+    const desde = minha && Date.parse(minha.created_at);
+    return !!desde && lista.some((m) => !m.out && m.type !== "comment" && Date.parse(m.created_at) >= desde
+      // os passos do fluxo do Tiflux não são resposta
+      && !/^\s*(fluxo_\d+|Enviar mensagem)\s*$/i.test(typeof m.body === "string" ? m.body : ""));
+  };
+  let consultas = 0;   // muda a cada envio: a série anterior para
+  const buscaDepoisDoEnvio = (clientMessageId, carrega) => {
+    const serie = ++consultas;
+    const inicio = Date.now();
+    const agenda = (i) => {
+      if (i >= CONSULTAS_MS.length) return;
+      setTimeout(async () => {
+        if (serie !== consultas) return;
+        if (document.hidden) return agenda(i + 1);
+        let lista = null;
+        try { lista = await carrega(); } catch {}
+        if (serie === consultas && lista && !respondeu(lista, clientMessageId)) agenda(i + 1);
+      }, Math.max(0, inicio + CONSULTAS_MS[i] - Date.now()));
+    };
+    agenda(0);
+  };
+
   const TIFLUX_SCRIPT_URL = "https://public-assets.tiflux.com/widget/tiflux-widget.iife.js";
   const DEFAULT_WIDGET_CONFIG = {
     // Valores de posicionamento e autenticação usados quando a página não os sobrescreve.
@@ -317,6 +347,17 @@
         }
         return input.slice(0, index) + injected + input.slice(index + anchor.length);
       };
+      // Busca depois do envio (buscaDepoisDoEnvio): injeção separada, vale mesmo se as personalizações abaixo falharem.
+      let soBusca = null;
+      try {
+        const enviado = 'Wo.emit({type:"message_sent",clientMessageId:n})';
+        source = injectOnce(source, enviado,
+          "(window.__SecullumAfterSend&&window.__SecullumAfterSend(n,()=>U.current({silent:!0}))," + enviado + ")");
+        window.__SecullumAfterSend = buscaDepoisDoEnvio;
+        soBusca = source;
+      } catch (error) {
+        console.warn("[SecullumWidget] A busca depois do envio ficou de fora: o widget do Tiflux mudou.", error);
+      }
       try {
       const injections = [
         [
@@ -350,7 +391,9 @@
       ];
       for (const [anchor, injected] of injections) source = injectOnce(source, anchor, injected);
       } catch (error) {
-        return loadVanillaWidget(error);
+        if (!soBusca) return loadVanillaWidget(error);
+        console.warn("[SecullumWidget] As personalizações locais falharam; fica só a busca depois do envio.", error);
+        source = soBusca;
       }
 
       return new Promise((resolve, reject) => {
