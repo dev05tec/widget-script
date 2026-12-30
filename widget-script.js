@@ -154,7 +154,7 @@
           }
           if (typeof message.body !== "string" || typeof message.message !== "string") {
             // Mensagem por webhook/evento pode trazer o corpo como objeto; o componente do Tiflux espera texto e quebra (tela branca).
-            console.warn("[SecullumWidget] Mensagem com corpo que não é texto; convertendo.", message);
+            if (typeof message.body !== "string") console.warn("[SecullumWidget] Mensagem com corpo que não é texto; convertendo.", message);
             const body = toText(message.body ?? message.message);
             message = { ...message, body, message: toText(message.message ?? body) };
           }
